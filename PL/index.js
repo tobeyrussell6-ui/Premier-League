@@ -31,14 +31,14 @@ const CFG = {
   pollInterval: 60_000
 };
 
-const TOKEN = process.env.DISCORD_TOKEN;
-const CLIENT_ID = process.env.DISCORD_CLIENT_ID;
-const GUILD_ID = process.env.DISCORD_GUILD_ID || null;
-const GROQ_KEY = process.env.GROQ_API_KEY || process.env.GROQ || null;
-const GROQ_MODEL = "llama-3.3-70b-versatile";
+const TOKEN = process.env.TOKEN;
+const CLIENT_ID = process.env.CLIENT;
+const GROQ_KEY = process.env.GROQ;
+
+const GROQ_MODEL = "openai/gpt-oss-120b";
 
 if (!TOKEN || !CLIENT_ID) {
-  console.error("Missing DISCORD_TOKEN or DISCORD_CLIENT_ID.");
+  console.error("Missing TOKEN or CLIENT environment variable.");
   process.exit(1);
 }
 
@@ -56,8 +56,9 @@ let database = {
 function loadDatabase() {
   try {
     if (fs.existsSync(DATA_FILE)) {
-      const contents = fs.readFileSync(DATA_FILE, "utf8");
-      const parsed = JSON.parse(contents);
+      const parsed = JSON.parse(
+        fs.readFileSync(DATA_FILE, "utf8")
+      );
 
       database = {
         settings: parsed.settings || {},
@@ -65,8 +66,7 @@ function loadDatabase() {
       };
     }
   } catch (error) {
-    console.error("Could not load database:", error.message);
-    database = { settings: {}, posts: {} };
+    console.error("Database loading failed:", error.message);
   }
 }
 
@@ -82,7 +82,7 @@ function saveDatabase() {
 
     fs.renameSync(temporaryFile, DATA_FILE);
   } catch (error) {
-    console.error("Could not save database:", error.message);
+    console.error("Database saving failed:", error.message);
   }
 }
 
@@ -144,7 +144,7 @@ const ESPN = {
 async function fetchJSON(url) {
   const response = await fetch(url, {
     headers: {
-      "User-Agent": "PremierLeagueDiscordBot/2.2",
+      "User-Agent": "PremierLeagueDiscordBot/3.0",
       Accept: "application/json"
     },
     signal: AbortSignal.timeout(15000)
@@ -386,12 +386,12 @@ function getTableMessage(rows) {
 }
 
 // ==========================================
-// GROQ AI
+// GROQ AI ASSISTANT
 // ==========================================
 
 async function askGroq(question) {
   if (!GROQ_KEY) {
-    throw new Error("Groq API key is not configured.");
+    throw new Error("GROQ environment variable is missing.");
   }
 
   const response = await fetch(
@@ -409,9 +409,10 @@ async function askGroq(question) {
             role: "system",
             content:
               "You are the Premier League Football Assistant. " +
-              "Answer Premier League football questions clearly. " +
+              "Answer Premier League football questions clearly and accurately. " +
               "Never invent live scores, fixtures, transfers or statistics. " +
-              "Explain when information may be out of date."
+              "If you do not know something, say so. " +
+              "Use clear formatting and concise explanations."
           },
           {
             role: "user",
@@ -419,22 +420,31 @@ async function askGroq(question) {
           }
         ],
         temperature: 0.5,
-        max_tokens: 800
+        max_completion_tokens: 1500
       }),
       signal: AbortSignal.timeout(30000)
     }
   );
 
+  const data = await response.json().catch(() => ({}));
+
   if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    console.error("Groq API error:", detail.slice(0, 500));
-    throw new Error(`Groq returned HTTP ${response.status}`);
+    const errorMessage =
+      data.error?.message ||
+      `Groq returned HTTP ${response.status}`;
+
+    console.error("Groq API error:", errorMessage);
+
+    throw new Error(`Groq API error: ${errorMessage}`);
   }
 
-  const data = await response.json();
+  const answer = data.choices?.[0]?.message?.content;
 
-  return data.choices?.[0]?.message?.content ||
-    "I couldn't generate a response.";
+  if (!answer) {
+    throw new Error("Groq returned an empty response.");
+  }
+
+  return answer;
 }
 
 // ==========================================
@@ -492,21 +502,21 @@ const commands = [
 
 // ==========================================
 // COMMAND REGISTRATION
+// GLOBAL COMMANDS - NO GUILD ID
 // ==========================================
 
 async function registerCommands() {
   const rest = new REST({ version: "10" })
     .setToken(TOKEN);
 
-  const route = GUILD_ID
-    ? Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID)
-    : Routes.applicationCommands(CLIENT_ID);
+  await rest.put(
+    Routes.applicationCommands(CLIENT_ID),
+    {
+      body: commands.map(command => command.toJSON())
+    }
+  );
 
-  await rest.put(route, {
-    body: commands.map(command => command.toJSON())
-  });
-
-  console.log("Premier League commands registered.");
+  console.log("Global Premier League commands registered.");
 }
 
 // ==========================================
@@ -646,22 +656,33 @@ async function updateAllGuilds() {
 }
 
 // ==========================================
-// INTERACTION RESPONSES
+// INTERACTION ERROR HANDLING
 // ==========================================
 
 async function sendError(interaction, error) {
   console.error("Interaction error:", error);
 
-  const message = {
-    content: "Something went wrong. Please try again.",
+  let message = "Something went wrong. Please try again.";
+
+  if (error.message?.includes("Groq API error:")) {
+    message =
+      "The Premier League AI assistant encountered an API error. Please try again later.";
+  }
+
+  if (error.name === "TimeoutError") {
+    message = "The request timed out. Please try again.";
+  }
+
+  const payload = {
+    content: message,
     flags: MessageFlags.Ephemeral
   };
 
   try {
     if (interaction.deferred || interaction.replied) {
-      await interaction.followUp(message);
+      await interaction.followUp(payload);
     } else {
-      await interaction.reply(message);
+      await interaction.reply(payload);
     }
   } catch (replyError) {
     console.error("Could not send error response:", replyError.message);
@@ -674,6 +695,7 @@ async function sendError(interaction, error) {
 
 client.on("interactionCreate", async interaction => {
   try {
+
     // TEAM AUTOCOMPLETE
 
     if (interaction.isAutocomplete()) {
@@ -956,7 +978,7 @@ client.on("interactionCreate", async interaction => {
 
       if (!GROQ_KEY) {
         await interaction.editReply({
-          content: "The AI assistant is currently unavailable. The bot owner needs to configure GROQ_API_KEY."
+          content: "The AI assistant is unavailable. The bot owner needs to configure GROQ."
         });
         return;
       }
