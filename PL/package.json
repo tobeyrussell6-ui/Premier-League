@@ -1,8 +1,8 @@
 
 {
-  "name": "matchday-bot",
-  "version": "2.1.0",
-  "description": "Matchday - Premier League live scores, fixtures, standings and AI football assistant",
+  "name": "premier-league-bot",
+  "version": "2.2.0",
+  "description": "Premier League - Live Scores, Fixtures, Standings and AI Football Assistant",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
