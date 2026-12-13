@@ -24,6 +24,7 @@ const Database = require("better-sqlite3");
 // ==========================================
 
 const CFG = {
+  name: "Premier League",
   colour: 0x3A003D,
   timezone: "Europe/London",
   pollInterval: 60_000
@@ -56,6 +57,9 @@ const client = new Client({
 // ==========================================
 // DATABASE
 // ==========================================
+
+// Keeping the existing database filename preserves
+// your previously saved server configurations.
 
 const db = new Database("matchday.sqlite");
 
@@ -103,7 +107,7 @@ const savePost = db.prepare(`
 `);
 
 // ==========================================
-// FOOTBALL DATA
+// ESPN FOOTBALL DATA
 // ==========================================
 
 const ESPN = {
@@ -120,14 +124,14 @@ const ESPN = {
 async function fetchJSON(url) {
   const response = await fetch(url, {
     headers: {
-      "User-Agent": "MatchdayDiscordBot/2.1",
+      "User-Agent": "PremierLeagueDiscordBot/2.1",
       Accept: "application/json"
     },
     signal: AbortSignal.timeout(15000)
   });
 
   if (!response.ok) {
-    throw new Error(`Football API error: ${response.status}`);
+    throw new Error(`ESPN API error: ${response.status}`);
   }
 
   return response.json();
@@ -152,6 +156,10 @@ async function getTeams() {
 async function getTeamRoster(teamId) {
   return fetchJSON(`${ESPN.teams}/${teamId}/roster`);
 }
+
+// ==========================================
+// UTILITIES
+// ==========================================
 
 function londonTime(date) {
   if (!date) return "Unavailable";
@@ -283,7 +291,7 @@ function getFixtureFeed(matches) {
   );
 
   return componentMessage(
-    "Upcoming Fixtures",
+    "Premier League Fixtures",
     "Scheduled Premier League matches.",
     upcoming.length
       ? upcoming.map(match => [
@@ -334,7 +342,9 @@ function getTableMessage(rows) {
   return componentMessage(
     "Premier League Table",
     "Current league standings.",
-    lines
+    lines.length
+      ? lines
+      : ["League standings are currently unavailable."]
   );
 }
 
@@ -357,10 +367,10 @@ async function askGroq(question) {
           {
             role: "system",
             content:
-              "You are Matchday, a helpful Premier League football assistant. " +
-              "Answer football questions clearly. Never invent live scores, " +
-              "fixtures, transfers or statistics. Explain when information " +
-              "may be out of date."
+              "You are the Premier League Football Assistant. " +
+              "Answer Premier League football questions clearly. " +
+              "Never invent live scores, fixtures, transfers or statistics. " +
+              "Explain when information may be out of date."
           },
           {
             role: "user",
@@ -391,7 +401,7 @@ async function askGroq(question) {
 const commands = [
   new SlashCommandBuilder()
     .setName("setup")
-    .setDescription("Configure Matchday")
+    .setDescription("Configure the Premier League bot")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .addChannelOption(option =>
       option.setName("channel")
@@ -420,7 +430,7 @@ const commands = [
 
   new SlashCommandBuilder()
     .setName("player")
-    .setDescription("Find a player")
+    .setDescription("Find a Premier League player")
     .addStringOption(option =>
       option.setName("name")
         .setDescription("Player name")
@@ -429,10 +439,10 @@ const commands = [
 
   new SlashCommandBuilder()
     .setName("ask")
-    .setDescription("Ask the AI a football question")
+    .setDescription("Ask the Premier League AI assistant")
     .addStringOption(option =>
       option.setName("question")
-        .setDescription("Your question")
+        .setDescription("Your football question")
         .setRequired(true)
     )
 ];
@@ -454,7 +464,7 @@ async function registerCommands() {
     }
   );
 
-  console.log("Global slash commands registered.");
+  console.log("Premier League commands registered.");
 }
 
 // ==========================================
@@ -501,7 +511,6 @@ async function getOrCreatePost(guild, type, payload) {
 
 async function updateAllGuilds() {
   const guilds = client.guilds.cache;
-
   const configurations = [];
 
   for (const guild of guilds.values()) {
@@ -519,8 +528,9 @@ async function updateAllGuilds() {
   if (!configurations.length) return;
 
   const needsMatches = configurations.some(
-    item => item.modules.includes("matches") ||
-            item.modules.includes("fixtures")
+    item =>
+      item.modules.includes("matches") ||
+      item.modules.includes("fixtures")
   );
 
   const needsTable = configurations.some(
@@ -586,7 +596,7 @@ async function updateAllGuilds() {
 
 client.on("interactionCreate", async interaction => {
   try {
-    // Autocomplete
+    // AUTOCOMPLETE
     if (interaction.isAutocomplete()) {
       if (interaction.commandName === "team") {
         const teams = await getTeams();
@@ -612,7 +622,7 @@ client.on("interactionCreate", async interaction => {
       return;
     }
 
-    // Module selection
+    // MODULE SELECTION
     if (interaction.isStringSelectMenu()) {
       if (interaction.customId.startsWith("pl_modules:")) {
         if (!interaction.guild) return;
@@ -635,7 +645,7 @@ client.on("interactionCreate", async interaction => {
           PermissionFlagsBits.ManageGuild
         )) {
           await interaction.reply({
-            content: "You need Manage Server permission to configure Matchday.",
+            content: "You need Manage Server permission to configure the bot.",
             flags: MessageFlags.Ephemeral
           });
           return;
@@ -648,7 +658,7 @@ client.on("interactionCreate", async interaction => {
         );
 
         await interaction.update({
-          content: "Matchday modules have been updated.",
+          content: "Premier League modules have been updated.",
           components: []
         });
 
@@ -676,7 +686,7 @@ client.on("interactionCreate", async interaction => {
         PermissionFlagsBits.ManageGuild
       )) {
         await interaction.reply({
-          content: "You need Manage Server permission to configure Matchday.",
+          content: "You need Manage Server permission to configure the bot.",
           flags: MessageFlags.Ephemeral
         });
         return;
@@ -713,7 +723,7 @@ client.on("interactionCreate", async interaction => {
 
       await interaction.reply({
         content:
-          `Matchday setup\n\n` +
+          `Premier League Configuration\n\n` +
           `Updates channel: <#${channel.id}>\n\n` +
           `Select which modules you want enabled.`,
         components: [
@@ -857,7 +867,7 @@ client.on("interactionCreate", async interaction => {
 
       await interaction.editReply(
         componentMessage(
-          "Matchday Football Assistant",
+          "Premier League Football Assistant",
           answer.slice(0, 4000)
         )
       );
@@ -887,6 +897,7 @@ client.once("ready", async () => {
   console.log("--------------------------------");
   console.log(`${client.user.tag} is online.`);
   console.log(`Serving ${client.guilds.cache.size} servers.`);
+  console.log("Premier League bot is running.");
   console.log("--------------------------------");
 
   try {
