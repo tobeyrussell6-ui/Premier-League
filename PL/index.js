@@ -40,7 +40,7 @@ const REQUIRED_ENV = [
 ];
 
 for (const key of REQUIRED_ENV) {
-  if (!process.env[key]) {
+  if (!process.env[key]?.trim()) {
     console.error(`Missing environment variable: ${key}`);
     process.exit(1);
   }
@@ -54,32 +54,40 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds]
 });
 
+client.on("error", error => {
+  console.error("Discord client error:", error);
+});
+
 // ==========================================
 // DATABASE
 // ==========================================
 
-// Keeping the existing database filename preserves
-// your previously saved server configurations.
+let db;
 
-const db = new Database("matchday.sqlite");
+try {
+  db = new Database("matchday.sqlite");
+  db.pragma("journal_mode = WAL");
+  db.pragma("busy_timeout = 5000");
 
-db.pragma("journal_mode = WAL");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS settings (
+      guild_id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL,
+      modules TEXT NOT NULL DEFAULT '["matches"]'
+    );
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS settings (
-    guild_id TEXT PRIMARY KEY,
-    channel_id TEXT NOT NULL,
-    modules TEXT NOT NULL DEFAULT '["matches"]'
-  );
-
-  CREATE TABLE IF NOT EXISTS posts (
-    guild_id TEXT NOT NULL,
-    post_type TEXT NOT NULL,
-    channel_id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    PRIMARY KEY (guild_id, post_type)
-  );
-`);
+    CREATE TABLE IF NOT EXISTS posts (
+      guild_id TEXT NOT NULL,
+      post_type TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      PRIMARY KEY (guild_id, post_type)
+    );
+  `);
+} catch (error) {
+  console.error("Database startup failed:", error);
+  process.exit(1);
+}
 
 const getSetting = db.prepare(
   "SELECT * FROM settings WHERE guild_id = ?"
@@ -107,7 +115,7 @@ const savePost = db.prepare(`
 `);
 
 // ==========================================
-// ESPN FOOTBALL DATA
+// ESPN API
 // ==========================================
 
 const ESPN = {
@@ -124,14 +132,14 @@ const ESPN = {
 async function fetchJSON(url) {
   const response = await fetch(url, {
     headers: {
-      "User-Agent": "PremierLeagueDiscordBot/2.1",
+      "User-Agent": "PremierLeagueDiscordBot/2.2",
       Accept: "application/json"
     },
     signal: AbortSignal.timeout(15000)
   });
 
   if (!response.ok) {
-    throw new Error(`ESPN API error: ${response.status}`);
+    throw new Error(`API returned HTTP ${response.status}`);
   }
 
   return response.json();
@@ -139,7 +147,6 @@ async function fetchJSON(url) {
 
 async function getMatches() {
   const data = await fetchJSON(ESPN.scoreboard);
-
   return (data.events || []).map(getMatchData);
 }
 
@@ -149,20 +156,31 @@ async function getStandings() {
 
 async function getTeams() {
   const data = await fetchJSON(ESPN.teams);
-
   return data.sports?.[0]?.leagues?.[0]?.teams || [];
 }
 
 async function getTeamRoster(teamId) {
-  return fetchJSON(`${ESPN.teams}/${teamId}/roster`);
+  return fetchJSON(`${ESPN.teams}/${encodeURIComponent(teamId)}/roster`);
 }
 
 // ==========================================
 // UTILITIES
 // ==========================================
 
+function clean(value) {
+  return String(value ?? "Unknown")
+    .replace(/[`*_~|]/g, "")
+    .slice(0, 150);
+}
+
 function londonTime(date) {
   if (!date) return "Unavailable";
+
+  const parsed = new Date(date);
+
+  if (Number.isNaN(parsed.getTime())) {
+    return "Unavailable";
+  }
 
   return new Intl.DateTimeFormat("en-GB", {
     timeZone: CFG.timezone,
@@ -171,20 +189,13 @@ function londonTime(date) {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false
-  }).format(new Date(date));
-}
-
-function clean(value) {
-  return String(value ?? "Unknown")
-    .replace(/[`*_~|]/g, "")
-    .slice(0, 150);
+  }).format(parsed);
 }
 
 function getMatchStatus(event) {
   const status = event.status;
 
   if (!status) return "Scheduled";
-
   if (status.type?.completed) return "Full Time";
 
   if (status.type?.state === "in") {
@@ -226,6 +237,22 @@ function getMatchData(event) {
   };
 }
 
+function safeModules(setting) {
+  try {
+    const modules = JSON.parse(setting.modules || '["matches"]');
+
+    if (!Array.isArray(modules)) {
+      return ["matches"];
+    }
+
+    return modules.filter(module =>
+      ["matches", "table", "fixtures"].includes(module)
+    );
+  } catch {
+    return ["matches"];
+  }
+}
+
 // ==========================================
 // COMPONENTS V2
 // ==========================================
@@ -235,7 +262,7 @@ function componentMessage(title, description, lines = []) {
     .setAccentColor(CFG.colour)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        `## ${title}\n${description}`
+        `## ${clean(title)}\n${description}`
       )
     );
 
@@ -267,7 +294,7 @@ function getMatchFeed(matches) {
     );
   }
 
-  const lines = matches.map(match => [
+  const lines = matches.slice(0, 15).map(match => [
     `### ${match.home} vs ${match.away}`,
     `## ${match.homeScore} - ${match.awayScore}`,
     `Status: ${match.status}`,
@@ -294,7 +321,7 @@ function getFixtureFeed(matches) {
     "Premier League Fixtures",
     "Scheduled Premier League matches.",
     upcoming.length
-      ? upcoming.map(match => [
+      ? upcoming.slice(0, 15).map(match => [
           `### ${match.home} vs ${match.away}`,
           `Kick-off: ${match.date}`,
           `Stadium: ${match.stadium}`
@@ -385,7 +412,9 @@ async function askGroq(question) {
   );
 
   if (!response.ok) {
-    throw new Error(`Groq error: ${response.status}`);
+    const detail = await response.text().catch(() => "");
+    console.error("Groq API response:", detail.slice(0, 500));
+    throw new Error(`Groq API returned HTTP ${response.status}`);
   }
 
   const data = await response.json();
@@ -448,7 +477,7 @@ const commands = [
 ];
 
 // ==========================================
-// GLOBAL COMMAND REGISTRATION
+// COMMAND REGISTRATION
 // ==========================================
 
 async function registerCommands() {
@@ -456,9 +485,7 @@ async function registerCommands() {
     .setToken(process.env.DISCORD_TOKEN);
 
   await rest.put(
-    Routes.applicationCommands(
-      process.env.DISCORD_CLIENT_ID
-    ),
+    Routes.applicationCommands(process.env.DISCORD_CLIENT_ID),
     {
       body: commands.map(command => command.toJSON())
     }
@@ -473,14 +500,19 @@ async function registerCommands() {
 
 async function getOrCreatePost(guild, type, payload) {
   const setting = getSetting.get(guild.id);
-
   if (!setting) return;
 
   const channel = await guild.channels.fetch(
     setting.channel_id
-  ).catch(() => null);
+  ).catch(error => {
+    console.error(`Could not fetch update channel in ${guild.name}:`, error.message);
+    return null;
+  });
 
-  if (!channel || !channel.isTextBased()) return;
+  if (!channel || !channel.isTextBased() || !channel.messages) {
+    console.error(`Update channel unavailable in ${guild.name}.`);
+    return;
+  }
 
   const existing = getPost.get(guild.id, type);
 
@@ -509,84 +541,121 @@ async function getOrCreatePost(guild, type, payload) {
 // MULTI-SERVER UPDATER
 // ==========================================
 
+let updateRunning = false;
+
 async function updateAllGuilds() {
-  const guilds = client.guilds.cache;
-  const configurations = [];
-
-  for (const guild of guilds.values()) {
-    const setting = getSetting.get(guild.id);
-
-    if (!setting) continue;
-
-    configurations.push({
-      guild,
-      setting,
-      modules: JSON.parse(setting.modules)
-    });
-  }
-
-  if (!configurations.length) return;
-
-  const needsMatches = configurations.some(
-    item =>
-      item.modules.includes("matches") ||
-      item.modules.includes("fixtures")
-  );
-
-  const needsTable = configurations.some(
-    item => item.modules.includes("table")
-  );
-
-  let matches = [];
-  let standings = [];
-
-  try {
-    if (needsMatches) {
-      matches = await getMatches();
-    }
-
-    if (needsTable) {
-      const data = await getStandings();
-      standings = extractStandings(data);
-    }
-  } catch (error) {
-    console.error("Football data update failed:", error.message);
+  if (updateRunning) {
+    console.log("An update is already running. Skipping this cycle.");
     return;
   }
 
-  for (const item of configurations) {
-    const { guild, modules } = item;
+  updateRunning = true;
 
-    try {
-      if (modules.includes("matches")) {
-        await getOrCreatePost(
-          guild,
-          "matches",
-          getMatchFeed(matches)
-        );
-      }
+  try {
+    const configurations = [];
 
-      if (modules.includes("fixtures")) {
-        await getOrCreatePost(
-          guild,
-          "fixtures",
-          getFixtureFeed(matches)
-        );
-      }
+    for (const guild of client.guilds.cache.values()) {
+      const setting = getSetting.get(guild.id);
+      if (!setting) continue;
 
-      if (modules.includes("table")) {
-        await getOrCreatePost(
-          guild,
-          "table",
-          getTableMessage(standings)
-        );
-      }
-    } catch (error) {
-      console.error(
-        `Update failed for ${guild.name}:`,
-        error.message
-      );
+      configurations.push({
+        guild,
+        modules: safeModules(setting)
+      });
     }
+
+    if (!configurations.length) return;
+
+    const needsMatches = configurations.some(item =>
+      item.modules.includes("matches") ||
+      item.modules.includes("fixtures")
+    );
+
+    const needsTable = configurations.some(item =>
+      item.modules.includes("table")
+    );
+
+    let matches = [];
+    let standings = [];
+
+    if (needsMatches) {
+      try {
+        matches = await getMatches();
+      } catch (error) {
+        console.error("Could not retrieve matches:", error.message);
+      }
+    }
+
+    if (needsTable) {
+      try {
+        const data = await getStandings();
+        standings = extractStandings(data);
+      } catch (error) {
+        console.error("Could not retrieve standings:", error.message);
+      }
+    }
+
+    for (const item of configurations) {
+      const { guild, modules } = item;
+
+      try {
+        if (modules.includes("matches") && needsMatches) {
+          await getOrCreatePost(
+            guild,
+            "matches",
+            getMatchFeed(matches)
+          );
+        }
+
+        if (modules.includes("fixtures") && needsMatches) {
+          await getOrCreatePost(
+            guild,
+            "fixtures",
+            getFixtureFeed(matches)
+          );
+        }
+
+        if (modules.includes("table") && needsTable) {
+          await getOrCreatePost(
+            guild,
+            "table",
+            getTableMessage(standings)
+          );
+        }
+      } catch (error) {
+        console.error(
+          `Update failed for ${guild.name}:`,
+          error
+        );
+      }
+    }
+  } catch (error) {
+    console.error("Updater error:", error);
+  } finally {
+    updateRunning = false;
+  }
+}
+
+// ==========================================
+// INTERACTION ERROR HANDLER
+// ==========================================
+
+async function respondWithError(interaction, error) {
+  console.error("Interaction error:", error);
+
+  const response = {
+    content: "Something went wrong. Please try again.",
+    flags: MessageFlags.Ephemeral
+  };
+
+  try {
+    if (interaction.deferred || interaction.replied) {
+      await interaction.followUp(response);
+    } else {
+      await interaction.reply(response);
+    }
+  } catch (replyError) {
+    console.error("Could not send interaction error:", replyError.message);
   }
 }
 
@@ -599,24 +668,32 @@ client.on("interactionCreate", async interaction => {
     // AUTOCOMPLETE
     if (interaction.isAutocomplete()) {
       if (interaction.commandName === "team") {
-        const teams = await getTeams();
+        try {
+          const teams = await getTeams();
 
-        const focused = interaction.options
-          .getFocused()
-          .toLowerCase();
+          const focused = interaction.options
+            .getFocused()
+            .toLowerCase();
 
-        const choices = teams
-          .map(item => item.team)
-          .filter(team =>
-            team.displayName.toLowerCase().includes(focused)
-          )
-          .slice(0, 25)
-          .map(team => ({
-            name: team.displayName,
-            value: team.displayName
-          }));
+          const choices = teams
+            .map(item => item.team)
+            .filter(team =>
+              team?.displayName?.toLowerCase().includes(focused)
+            )
+            .slice(0, 25)
+            .map(team => ({
+              name: team.displayName,
+              value: team.displayName
+            }));
 
-        await interaction.respond(choices);
+          await interaction.respond(choices);
+        } catch (error) {
+          console.error("Team autocomplete failed:", error.message);
+
+          if (!interaction.responded) {
+            await interaction.respond([]);
+          }
+        }
       }
 
       return;
@@ -624,47 +701,52 @@ client.on("interactionCreate", async interaction => {
 
     // MODULE SELECTION
     if (interaction.isStringSelectMenu()) {
-      if (interaction.customId.startsWith("pl_modules:")) {
-        if (!interaction.guild) return;
+      if (!interaction.customId.startsWith("pl_modules:")) return;
 
-        const channelId = interaction.customId.split(":")[1];
-
-        const channel = await interaction.guild.channels.fetch(
-          channelId
-        ).catch(() => null);
-
-        if (!channel || !channel.isTextBased()) {
-          await interaction.reply({
-            content: "The configured channel could not be found.",
-            flags: MessageFlags.Ephemeral
-          });
-          return;
-        }
-
-        if (!interaction.memberPermissions?.has(
-          PermissionFlagsBits.ManageGuild
-        )) {
-          await interaction.reply({
-            content: "You need Manage Server permission to configure the bot.",
-            flags: MessageFlags.Ephemeral
-          });
-          return;
-        }
-
-        saveSetting.run(
-          interaction.guild.id,
-          channel.id,
-          JSON.stringify(interaction.values)
-        );
-
-        await interaction.update({
-          content: "Premier League modules have been updated.",
-          components: []
+      if (!interaction.guild) {
+        await interaction.reply({
+          content: "This menu can only be used inside a server.",
+          flags: MessageFlags.Ephemeral
         });
-
-        await updateAllGuilds();
+        return;
       }
 
+      if (!interaction.memberPermissions?.has(
+        PermissionFlagsBits.ManageGuild
+      )) {
+        await interaction.reply({
+          content: "You need Manage Server permission to configure the bot.",
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      const channelId = interaction.customId.split(":")[1];
+
+      const channel = await interaction.guild.channels.fetch(
+        channelId
+      ).catch(() => null);
+
+      if (!channel || !channel.isTextBased() || !channel.messages) {
+        await interaction.reply({
+          content: "The configured channel could not be found.",
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      saveSetting.run(
+        interaction.guild.id,
+        channel.id,
+        JSON.stringify(interaction.values)
+      );
+
+      await interaction.update({
+        content: "Premier League modules have been updated.",
+        components: []
+      });
+
+      await updateAllGuilds();
       return;
     }
 
@@ -694,11 +776,13 @@ client.on("interactionCreate", async interaction => {
 
       const channel = interaction.options.getChannel("channel");
 
-      saveSetting.run(
-        interaction.guild.id,
-        channel.id,
-        JSON.stringify(["matches"])
-      );
+      if (!channel || !channel.isTextBased() || !channel.messages) {
+        await interaction.reply({
+          content: "Please select a valid text channel.",
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
 
       const menu = new StringSelectMenuBuilder()
         .setCustomId(`pl_modules:${channel.id}`)
@@ -732,7 +816,6 @@ client.on("interactionCreate", async interaction => {
         flags: MessageFlags.Ephemeral
       });
 
-      await updateAllGuilds();
       return;
     }
 
@@ -742,10 +825,7 @@ client.on("interactionCreate", async interaction => {
 
       const matches = await getMatches();
 
-      await interaction.editReply(
-        getMatchFeed(matches)
-      );
-
+      await interaction.editReply(getMatchFeed(matches));
       return;
     }
 
@@ -767,13 +847,12 @@ client.on("interactionCreate", async interaction => {
       await interaction.deferReply();
 
       const name = interaction.options.getString("name");
-
       const teams = await getTeams();
 
       const match = teams
         .map(item => item.team)
         .find(team =>
-          team.displayName.toLowerCase() === name.toLowerCase()
+          team?.displayName?.toLowerCase() === name.toLowerCase()
         );
 
       if (!match) {
@@ -809,7 +888,6 @@ client.on("interactionCreate", async interaction => {
       await interaction.deferReply();
 
       const name = interaction.options.getString("name");
-
       const teams = await getTeams();
 
       let found = null;
@@ -817,6 +895,7 @@ client.on("interactionCreate", async interaction => {
 
       for (const item of teams) {
         const team = item.team;
+        if (!team?.id) continue;
 
         try {
           const roster = await getTeamRoster(team.id);
@@ -832,7 +911,10 @@ client.on("interactionCreate", async interaction => {
             break;
           }
         } catch (error) {
-          console.error("Roster lookup failed:", error.message);
+          console.error(
+            `Roster lookup failed for ${team.displayName}:`,
+            error.message
+          );
         }
       }
 
@@ -846,10 +928,10 @@ client.on("interactionCreate", async interaction => {
       await interaction.editReply(
         componentMessage(
           found.displayName,
-          `Club: ${club}\nPosition: ${found.position?.displayName || "Not available"}`,
+          `Club: ${clean(club)}\nPosition: ${clean(found.position?.displayName || "Not available")}`,
           [
-            `Nationality: ${found.citizenship || "Not available"}`,
-            `Jersey: ${found.jersey || "Not available"}`
+            `Nationality: ${clean(found.citizenship || "Not available")}`,
+            `Jersey: ${clean(found.jersey || "Not available")}`
           ]
         )
       );
@@ -862,7 +944,6 @@ client.on("interactionCreate", async interaction => {
       await interaction.deferReply();
 
       const question = interaction.options.getString("question");
-
       const answer = await askGroq(question);
 
       await interaction.editReply(
@@ -871,27 +952,20 @@ client.on("interactionCreate", async interaction => {
           answer.slice(0, 4000)
         )
       );
+
+      return;
     }
 
   } catch (error) {
-    console.error("Interaction error:", error);
-
-    const response = {
-      content: "Something went wrong. Please try again.",
-      flags: MessageFlags.Ephemeral
-    };
-
-    if (interaction.deferred || interaction.replied) {
-      await interaction.followUp(response).catch(() => {});
-    } else {
-      await interaction.reply(response).catch(() => {});
-    }
+    await respondWithError(interaction, error);
   }
 });
 
 // ==========================================
 // BOT STARTUP
 // ==========================================
+
+let updaterStarted = false;
 
 client.once("ready", async () => {
   console.log("--------------------------------");
@@ -902,17 +976,26 @@ client.once("ready", async () => {
 
   try {
     await registerCommands();
-    await updateAllGuilds();
   } catch (error) {
-    console.error("Startup error:", error);
+    console.error("Command registration failed:", error);
   }
 
-  setInterval(() => {
-    updateAllGuilds().catch(error => {
-      console.error("Automatic update error:", error);
-    });
-  }, CFG.pollInterval);
+  await updateAllGuilds();
+
+  if (!updaterStarted) {
+    updaterStarted = true;
+
+    setInterval(() => {
+      updateAllGuilds().catch(error => {
+        console.error("Automatic update error:", error);
+      });
+    }, CFG.pollInterval);
+  }
 });
+
+// ==========================================
+// SERVER EVENTS
+// ==========================================
 
 client.on("guildCreate", guild => {
   console.log(`Added to server: ${guild.name}`);
@@ -922,8 +1005,24 @@ client.on("guildDelete", guild => {
   console.log(`Removed from server: ${guild.name}`);
 });
 
+// ==========================================
+// PROCESS ERROR HANDLING
+// ==========================================
+
 process.on("unhandledRejection", error => {
-  console.error("Unhandled rejection:", error);
+  console.error("Unhandled promise rejection:", error);
 });
 
-client.login(process.env.DISCORD_TOKEN);
+process.on("uncaughtException", error => {
+  console.error("Uncaught exception:", error);
+  process.exit(1);
+});
+
+// ==========================================
+// LOGIN
+// ==========================================
+
+client.login(process.env.DISCORD_TOKEN).catch(error => {
+  console.error("Discord login failed:", error);
+  process.exit(1);
+});
