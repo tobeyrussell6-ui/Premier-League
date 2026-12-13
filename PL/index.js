@@ -14,9 +14,12 @@ const {
   SeparatorBuilder,
   ActionRowBuilder,
   StringSelectMenuBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   ChannelType
 } = require("discord.js");
 
+const Database = require("better-sqlite3");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -28,7 +31,9 @@ const CFG = {
   name: "Premier League",
   colour: 0x3A003D,
   timezone: "Europe/London",
-  pollInterval: 60_000
+  pollInterval: 60_000,
+  maxHistory: 24,
+  rosterCacheTime: 10 * 60 * 1000
 };
 
 const TOKEN = process.env.TOKEN;
@@ -43,12 +48,38 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 // ==========================================
-// STORAGE
+// DATABASE
 // ==========================================
 
 const DATA_FILE = path.join(__dirname, "premier-league-data.json");
+const DB_FILE = path.join(__dirname, "premier-league.sqlite");
 
-let database = {
+const db = new Database(DB_FILE);
+
+db.pragma("journal_mode = WAL");
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS conversation_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS conversation_thread_idx
+  ON conversation_messages(thread_id, id);
+`);
+
+const database = {
   settings: {},
   posts: {}
 };
@@ -60,13 +91,11 @@ function loadDatabase() {
         fs.readFileSync(DATA_FILE, "utf8")
       );
 
-      database = {
-        settings: parsed.settings || {},
-        posts: parsed.posts || {}
-      };
+      database.settings = parsed.settings || {};
+      database.posts = parsed.posts || {};
     }
   } catch (error) {
-    console.error("Database loading failed:", error.message);
+    console.error("Settings database error:", error);
   }
 }
 
@@ -82,7 +111,7 @@ function saveDatabase() {
 
     fs.renameSync(temporaryFile, DATA_FILE);
   } catch (error) {
-    console.error("Database saving failed:", error.message);
+    console.error("Settings save error:", error);
   }
 }
 
@@ -112,6 +141,76 @@ function savePost(guildId, type, channelId, messageId) {
   saveDatabase();
 }
 
+function getSession(guildId, userId) {
+  return db.prepare(`
+    SELECT * FROM sessions
+    WHERE guild_id = ? AND user_id = ?
+  `).get(guildId, userId);
+}
+
+function getSessionByThread(threadId) {
+  return db.prepare(`
+    SELECT * FROM sessions
+    WHERE thread_id = ?
+  `).get(threadId);
+}
+
+function createSession(guildId, userId, threadId) {
+  db.prepare(`
+    INSERT INTO sessions
+    (guild_id, user_id, thread_id, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(guildId, userId, threadId, Date.now());
+}
+
+function endSession(guildId, userId) {
+  const session = getSession(guildId, userId);
+
+  if (!session) return null;
+
+  db.prepare(`
+    DELETE FROM conversation_messages
+    WHERE thread_id = ?
+  `).run(session.thread_id);
+
+  db.prepare(`
+    DELETE FROM sessions
+    WHERE guild_id = ? AND user_id = ?
+  `).run(guildId, userId);
+
+  return session;
+}
+
+function addConversationMessage(threadId, role, content) {
+  db.prepare(`
+    INSERT INTO conversation_messages
+    (thread_id, role, content, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(threadId, role, content, Date.now());
+
+  db.prepare(`
+    DELETE FROM conversation_messages
+    WHERE thread_id = ?
+    AND id NOT IN (
+      SELECT id FROM conversation_messages
+      WHERE thread_id = ?
+      ORDER BY id DESC
+      LIMIT ?
+    )
+  `).run(threadId, threadId, CFG.maxHistory);
+}
+
+function getConversationHistory(threadId) {
+  return db.prepare(`
+    SELECT role, content
+    FROM conversation_messages
+    WHERE thread_id = ?
+    ORDER BY id DESC
+    LIMIT ?
+  `).all(threadId, CFG.maxHistory)
+    .reverse();
+}
+
 loadDatabase();
 
 // ==========================================
@@ -119,7 +218,11 @@ loadDatabase();
 // ==========================================
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds]
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
+  ]
 });
 
 client.on("error", error => {
@@ -127,7 +230,7 @@ client.on("error", error => {
 });
 
 // ==========================================
-// ESPN API
+// ESPN FOOTBALL DATA
 // ==========================================
 
 const ESPN = {
@@ -144,14 +247,14 @@ const ESPN = {
 async function fetchJSON(url) {
   const response = await fetch(url, {
     headers: {
-      "User-Agent": "PremierLeagueDiscordBot/3.0",
+      "User-Agent": "PremierLeagueDiscordBot/4.0",
       Accept: "application/json"
     },
     signal: AbortSignal.timeout(15000)
   });
 
   if (!response.ok) {
-    throw new Error(`ESPN returned HTTP ${response.status}`);
+    throw new Error(`ESPN HTTP ${response.status}: ${url}`);
   }
 
   return response.json();
@@ -159,6 +262,7 @@ async function fetchJSON(url) {
 
 async function getMatches() {
   const data = await fetchJSON(ESPN.scoreboard);
+
   return (data.events || []).map(getMatchData);
 }
 
@@ -168,13 +272,50 @@ async function getStandings() {
 
 async function getTeams() {
   const data = await fetchJSON(ESPN.teams);
+
   return data.sports?.[0]?.leagues?.[0]?.teams || [];
 }
 
+function normalizeAthletes(data) {
+  if (!Array.isArray(data)) return [];
+
+  return data.flatMap(group => {
+    if (group.athlete) return [group.athlete];
+
+    if (Array.isArray(group.items)) {
+      return group.items;
+    }
+
+    return [group];
+  }).filter(player => player && player.id);
+}
+
+const rosterCache = new Map();
+
 async function getTeamRoster(teamId) {
-  return fetchJSON(
+  const cached = rosterCache.get(String(teamId));
+
+  if (cached && Date.now() - cached.time < CFG.rosterCacheTime) {
+    return cached.data;
+  }
+
+  const data = await fetchJSON(
     `${ESPN.teams}/${encodeURIComponent(teamId)}/roster`
   );
+
+  const athletes = normalizeAthletes(data.athletes || []);
+
+  const result = {
+    athletes,
+    raw: data
+  };
+
+  rosterCache.set(String(teamId), {
+    time: Date.now(),
+    data: result
+  });
+
+  return result;
 }
 
 // ==========================================
@@ -184,7 +325,7 @@ async function getTeamRoster(teamId) {
 function clean(value) {
   return String(value ?? "Unknown")
     .replace(/[`*_~|]/g, "")
-    .slice(0, 150);
+    .slice(0, 180);
 }
 
 function londonTime(date) {
@@ -251,6 +392,54 @@ function getMatchData(event) {
   };
 }
 
+function extractStandings(data) {
+  let entries = [];
+
+  function search(node) {
+    if (!node || typeof node !== "object" || entries.length) return;
+
+    if (node.standings?.entries) {
+      entries = node.standings.entries;
+      return;
+    }
+
+    if (node.entries && Array.isArray(node.entries)) {
+      if (node.entries.some(entry => entry.team)) {
+        entries = node.entries;
+        return;
+      }
+    }
+
+    for (const value of Object.values(node)) {
+      if (value && typeof value === "object") {
+        search(value);
+      }
+    }
+  }
+
+  search(data);
+
+  return entries.map(entry => {
+    const stats = {};
+
+    for (const stat of entry.stats || []) {
+      stats[stat.name] = stat.value;
+    }
+
+    return {
+      name: entry.team?.displayName || "Unknown",
+      played: stats.gamesPlayed ?? "-",
+      won: stats.wins ?? "-",
+      drawn: stats.ties ?? "-",
+      lost: stats.losses ?? "-",
+      goalsFor: stats.pointsFor ?? "-",
+      goalsAgainst: stats.pointsAgainst ?? "-",
+      points: stats.points ?? "-",
+      gd: stats.pointDifferential ?? "-"
+    };
+  });
+}
+
 function getModules(setting) {
   const allowed = ["matches", "table", "fixtures"];
 
@@ -293,10 +482,107 @@ function componentMessage(title, description, lines = []) {
 }
 
 // ==========================================
+// GROQ FOOTBALL INTELLIGENCE
+// ==========================================
+
+async function askGroq(question, context = "", history = []) {
+  if (!GROQ_KEY) {
+    throw new Error("GROQ environment variable is missing.");
+  }
+
+  const messages = [
+    {
+      role: "system",
+      content:
+        "You are the Premier League Football Intelligence Assistant. " +
+        "You specialise in Premier League clubs, players, managers, " +
+        "matches, tactics, football rules, statistics and history. " +
+        "Use supplied football data as the factual source. " +
+        "Never invent live scores, player statistics, league positions, " +
+        "transfers or other current information. " +
+        "Clearly distinguish confirmed facts from analysis or opinion. " +
+        "If the supplied data does not contain an answer, say so. " +
+        "Use clear Discord-friendly Markdown. " +
+        "Do not use excessive headings or unnecessary filler."
+    }
+  ];
+
+  if (context) {
+    messages.push({
+      role: "system",
+      content: `Verified football information:\n${context}`
+    });
+  }
+
+  for (const item of history) {
+    if (
+      ["user", "assistant"].includes(item.role) &&
+      typeof item.content === "string"
+    ) {
+      messages.push({
+        role: item.role,
+        content: item.content
+      });
+    }
+  }
+
+  messages.push({
+    role: "user",
+    content: question
+  });
+
+  const response = await fetch(
+    "https://api.groq.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${GROQ_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        messages,
+        temperature: 0.4,
+        max_completion_tokens: 1800
+      }),
+      signal: AbortSignal.timeout(35000)
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const reason =
+      data.error?.message ||
+      `Groq HTTP ${response.status}`;
+
+    console.error("Groq error:", reason);
+
+    throw new Error(`Groq API error: ${reason}`);
+  }
+
+  const answer = data.choices?.[0]?.message?.content;
+
+  if (!answer || typeof answer !== "string") {
+    throw new Error("Groq returned an empty response.");
+  }
+
+  return answer.trim();
+}
+
+async function sendAIMessage(interaction, title, question, context) {
+  const answer = await askGroq(question, context);
+
+  await interaction.editReply(
+    componentMessage(title, answer.slice(0, 4000))
+  );
+}
+
+// ==========================================
 // MATCH CENTRE
 // ==========================================
 
-function getMatchFeed(matches) {
+async function getMatchFeed(matches) {
   if (!matches.length) {
     return componentMessage(
       "Premier League Match Centre",
@@ -340,37 +626,8 @@ function getFixtureFeed(matches) {
   );
 }
 
-// ==========================================
-// LEAGUE TABLE
-// ==========================================
-
-function extractStandings(data) {
-  const entries =
-    data.children?.[0]?.standings?.entries ||
-    data.standings?.entries ||
-    [];
-
-  return entries.map(entry => {
-    const stats = {};
-
-    for (const stat of entry.stats || []) {
-      stats[stat.name] = stat.value;
-    }
-
-    return {
-      name: entry.team?.displayName || "Unknown",
-      played: stats.gamesPlayed ?? "-",
-      won: stats.wins ?? "-",
-      drawn: stats.ties ?? "-",
-      lost: stats.losses ?? "-",
-      points: stats.points ?? "-",
-      gd: stats.pointDifferential ?? "-"
-    };
-  });
-}
-
 function getTableMessage(rows) {
-  const lines = rows.slice(0, 15).map((team, index) =>
+  const lines = rows.slice(0, 20).map((team, index) =>
     `**${index + 1}. ${clean(team.name)}**\n` +
     `P: ${team.played} | W: ${team.won} | D: ${team.drawn} | L: ${team.lost}\n` +
     `GD: ${team.gd} | Points: ${team.points}`
@@ -386,65 +643,70 @@ function getTableMessage(rows) {
 }
 
 // ==========================================
-// GROQ AI ASSISTANT
+// PLAYER SEARCH
 // ==========================================
 
-async function askGroq(question) {
-  if (!GROQ_KEY) {
-    throw new Error("GROQ environment variable is missing.");
-  }
+async function findPlayer(name, teams) {
+  const target = name.trim().toLowerCase();
 
-  const response = await fetch(
-    "https://api.groq.com/openai/v1/chat/completions",
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${GROQ_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are the Premier League Football Assistant. " +
-              "Answer Premier League football questions clearly and accurately. " +
-              "Never invent live scores, fixtures, transfers or statistics. " +
-              "If you do not know something, say so. " +
-              "Use clear formatting and concise explanations."
-          },
-          {
-            role: "user",
-            content: question
-          }
-        ],
-        temperature: 0.5,
-        max_completion_tokens: 1500
-      }),
-      signal: AbortSignal.timeout(30000)
+  // Search cached rosters first.
+  for (const item of teams) {
+    const team = item.team;
+    if (!team?.id) continue;
+
+    const cached = rosterCache.get(String(team.id));
+
+    if (cached) {
+      const player = cached.data.athletes.find(
+        athlete =>
+          athlete.displayName?.toLowerCase() === target
+      );
+
+      if (player) {
+        return {
+          player,
+          club: team.displayName
+        };
+      }
     }
-  );
-
-  const data = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    const errorMessage =
-      data.error?.message ||
-      `Groq returned HTTP ${response.status}`;
-
-    console.error("Groq API error:", errorMessage);
-
-    throw new Error(`Groq API error: ${errorMessage}`);
   }
 
-  const answer = data.choices?.[0]?.message?.content;
+  // Fetch in small batches to avoid excessive requests.
+  for (let i = 0; i < teams.length; i += 5) {
+    const batch = teams.slice(i, i + 5);
 
-  if (!answer) {
-    throw new Error("Groq returned an empty response.");
+    const results = await Promise.all(
+      batch.map(async item => {
+        const team = item.team;
+        if (!team?.id) return null;
+
+        try {
+          const roster = await getTeamRoster(team.id);
+
+          const player = roster.athletes.find(
+            athlete =>
+              athlete.displayName?.toLowerCase() === target
+          );
+
+          return player
+            ? { player, club: team.displayName }
+            : null;
+        } catch (error) {
+          console.error(
+            `Roster lookup failed for ${team.displayName}:`,
+            error.message
+          );
+
+          return null;
+        }
+      })
+    );
+
+    const found = results.find(Boolean);
+    if (found) return found;
   }
 
-  return answer;
+  return null;
 }
 
 // ==========================================
@@ -459,7 +721,10 @@ const commands = [
     .addChannelOption(option =>
       option.setName("channel")
         .setDescription("Automatic updates channel")
-        .addChannelTypes(ChannelType.GuildText)
+        .addChannelTypes(
+          ChannelType.GuildText,
+          ChannelType.GuildAnnouncement
+        )
         .setRequired(true)
     ),
 
@@ -492,22 +757,15 @@ const commands = [
 
   new SlashCommandBuilder()
     .setName("ask")
-    .setDescription("Ask the Premier League AI assistant")
-    .addStringOption(option =>
-      option.setName("question")
-        .setDescription("Your football question")
-        .setRequired(true)
-    )
+    .setDescription("Start or manage your private football AI conversation")
 ];
 
 // ==========================================
 // COMMAND REGISTRATION
-// GLOBAL COMMANDS - NO GUILD ID
 // ==========================================
 
 async function registerCommands() {
-  const rest = new REST({ version: "10" })
-    .setToken(TOKEN);
+  const rest = new REST({ version: "10" }).setToken(TOKEN);
 
   await rest.put(
     Routes.applicationCommands(CLIENT_ID),
@@ -516,7 +774,7 @@ async function registerCommands() {
     }
   );
 
-  console.log("Global Premier League commands registered.");
+  console.log("Exactly six global commands registered.");
 }
 
 // ==========================================
@@ -534,7 +792,11 @@ async function getOrCreatePost(guild, type, payload) {
     return null;
   });
 
-  if (!channel || !channel.isTextBased() || !channel.messages) {
+  if (
+    !channel ||
+    !channel.isTextBased() ||
+    !channel.messages
+  ) {
     console.error(`Invalid update channel in ${guild.name}.`);
     return;
   }
@@ -621,15 +883,15 @@ async function updateAllGuilds() {
       const { guild, modules } = item;
 
       try {
-        if (modules.includes("matches") && needsMatches) {
+        if (modules.includes("matches")) {
           await getOrCreatePost(
             guild,
             "matches",
-            getMatchFeed(matches)
+            await getMatchFeed(matches)
           );
         }
 
-        if (modules.includes("fixtures") && needsMatches) {
+        if (modules.includes("fixtures")) {
           await getOrCreatePost(
             guild,
             "fixtures",
@@ -637,7 +899,7 @@ async function updateAllGuilds() {
           );
         }
 
-        if (modules.includes("table") && needsTable) {
+        if (modules.includes("table")) {
           await getOrCreatePost(
             guild,
             "table",
@@ -648,46 +910,303 @@ async function updateAllGuilds() {
         console.error(`Update failed in ${guild.name}:`, error);
       }
     }
-  } catch (error) {
-    console.error("Automatic updater failed:", error);
   } finally {
     updateRunning = false;
   }
 }
 
 // ==========================================
-// INTERACTION ERROR HANDLING
+// ERROR HANDLING
 // ==========================================
 
 async function sendError(interaction, error) {
-  console.error("Interaction error:", error);
+  console.error(
+    `[${interaction.commandName || interaction.customId || "EVENT"}]`,
+    error
+  );
 
-  let message = "Something went wrong. Please try again.";
+  let message = "The operation failed. Check the bot logs for details.";
 
   if (error.message?.includes("Groq API error:")) {
-    message =
-      "The Premier League AI assistant encountered an API error. Please try again later.";
-  }
-
-  if (error.name === "TimeoutError") {
+    message = "The football AI encountered an API error. Please try again later.";
+  } else if (
+    error.name === "TimeoutError" ||
+    error.name === "AbortError"
+  ) {
     message = "The request timed out. Please try again.";
+  } else if (error.message?.includes("ESPN HTTP")) {
+    message = "Football data is temporarily unavailable. Please try again.";
   }
-
-  const payload = {
-    content: message,
-    flags: MessageFlags.Ephemeral
-  };
 
   try {
     if (interaction.deferred || interaction.replied) {
-      await interaction.followUp(payload);
+      await interaction.followUp({
+        content: message,
+        flags: MessageFlags.Ephemeral
+      });
     } else {
-      await interaction.reply(payload);
+      await interaction.reply({
+        content: message,
+        flags: MessageFlags.Ephemeral
+      });
     }
   } catch (replyError) {
-    console.error("Could not send error response:", replyError.message);
+    console.error("Error response failed:", replyError);
   }
 }
+
+// ==========================================
+// ASK BUTTONS
+// ==========================================
+
+function askButtons(userId, hasSession) {
+  const row = new ActionRowBuilder();
+
+  if (!hasSession) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`ask:start:${userId}`)
+        .setLabel("Start Conversation")
+        .setStyle(ButtonStyle.Success)
+    );
+  } else {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`ask:continue:${userId}`)
+        .setLabel("Continue Conversation")
+        .setStyle(ButtonStyle.Primary),
+
+      new ButtonBuilder()
+        .setCustomId(`ask:end:${userId}`)
+        .setLabel("End Conversation")
+        .setStyle(ButtonStyle.Danger)
+    );
+  }
+
+  return row;
+}
+
+async function handleAskButton(interaction) {
+  const [, action, ownerId] = interaction.customId.split(":");
+
+  if (interaction.user.id !== ownerId) {
+    await interaction.reply({
+      content: "These conversation controls belong to another user.",
+      flags: MessageFlags.Ephemeral
+    });
+    return;
+  }
+
+  const guildId = interaction.guildId;
+  const userId = interaction.user.id;
+
+  let session = getSession(guildId, userId);
+
+  if (action === "start") {
+    if (session) {
+      await interaction.update({
+        content: "You already have an active conversation.",
+        components: [askButtons(userId, true)]
+      });
+      return;
+    }
+
+    await interaction.deferUpdate();
+
+    const parent = interaction.channel;
+
+    if (
+      !parent ||
+      !parent.threads ||
+      ![
+        ChannelType.GuildText,
+        ChannelType.GuildAnnouncement
+      ].includes(parent.type)
+    ) {
+      await interaction.editReply({
+        content: "I cannot create a private thread in this channel. Please use /ask in a standard text channel.",
+        components: []
+      });
+      return;
+    }
+
+    const thread = await parent.threads.create({
+      name: `Football AI - ${interaction.user.username}`,
+      type: ChannelType.PrivateThread,
+      invitable: false,
+      autoArchiveDuration: 1440,
+      reason: `Private football AI conversation for ${userId}`
+    });
+
+    try {
+      await thread.members.add(userId);
+    } catch (error) {
+      await thread.delete().catch(() => {});
+      throw new Error(
+        `Could not add conversation owner to private thread: ${error.message}`
+      );
+    }
+
+    createSession(guildId, userId, thread.id);
+
+    await thread.send({
+      content:
+        `Welcome to your private Premier League AI conversation, <@${userId}>.\n\n` +
+        `You can now send normal messages in this thread. ` +
+        `I'll remember the conversation as it develops.\n\n` +
+        `Use /ask again to manage your session.`
+    });
+
+    await interaction.editReply({
+      content: `Your conversation has been created: <#${thread.id}>\n\nYou can now chat normally inside your private thread.`,
+      components: []
+    });
+
+    return;
+  }
+
+  if (!session) {
+    await interaction.update({
+      content: "You don't have an active conversation. Run /ask to start one.",
+      components: []
+    });
+    return;
+  }
+
+  if (action === "continue") {
+    const thread = await client.channels.fetch(
+      session.thread_id
+    ).catch(() => null);
+
+    if (!thread) {
+      endSession(guildId, userId);
+
+      await interaction.update({
+        content: "Your previous conversation is no longer available. Run /ask to start a new one.",
+        components: []
+      });
+      return;
+    }
+
+    if (thread.archived) {
+      await thread.setArchived(false);
+    }
+
+    await thread.members.add(userId).catch(() => {});
+
+    await interaction.update({
+      content: `Your conversation is ready: <#${thread.id}>`,
+      components: []
+    });
+
+    return;
+  }
+
+  if (action === "end") {
+    const ended = endSession(guildId, userId);
+
+    if (!ended) {
+      await interaction.update({
+        content: "You don't have an active conversation.",
+        components: []
+      });
+      return;
+    }
+
+    const thread = await client.channels.fetch(
+      ended.thread_id
+    ).catch(() => null);
+
+    if (thread?.isThread()) {
+      await thread.setArchived(true).catch(error => {
+        console.error("Thread archive failed:", error);
+      });
+    }
+
+    await interaction.update({
+      content: "Your conversation has ended. Your conversation memory has been cleared. Run /ask whenever you want to start a new conversation.",
+      components: []
+    });
+  }
+}
+
+// ==========================================
+// CONTINUOUS CONVERSATION LISTENER
+// ==========================================
+
+const processingThreads = new Set();
+
+client.on("messageCreate", async message => {
+  try {
+    if (message.author.bot) return;
+    if (!message.guild || !message.channel.isThread()) return;
+
+    const threadId = message.channel.id;
+    const session = getSessionByThread(threadId);
+
+    if (!session) return;
+
+    // Only the conversation owner can use this AI session.
+    if (message.author.id !== session.user_id) {
+      console.warn(
+        `Rejected non-owner message in private thread ${threadId}.`
+      );
+      return;
+    }
+
+    if (processingThreads.has(threadId)) {
+      await message.reply(
+        "I'm still processing your previous message. Please wait a moment."
+      );
+      return;
+    }
+
+    processingThreads.add(threadId);
+
+    try {
+      await message.channel.sendTyping();
+
+      const question = message.content.trim();
+
+      if (!question) {
+        await message.reply("Please send a text question.");
+        return;
+      }
+
+      addConversationMessage(threadId, "user", question);
+
+      const history = getConversationHistory(threadId);
+
+      const answer = await askGroq(
+        question,
+        "The user is having an ongoing personal Premier League football conversation. Maintain context from the conversation history. Do not invent live football information.",
+        history.slice(0, -1)
+      );
+
+      addConversationMessage(threadId, "assistant", answer);
+
+      // Discord message limit is 2000 characters.
+      const chunks = answer.match(/[\s\S]{1,1900}/g) || [];
+
+      for (const chunk of chunks) {
+        await message.channel.send({
+          content: chunk,
+          allowedMentions: { parse: [] }
+        });
+      }
+    } catch (error) {
+      console.error("Conversation error:", error);
+
+      await message.reply(
+        "I couldn't process that message. Please try again."
+      ).catch(() => {});
+    } finally {
+      processingThreads.delete(threadId);
+    }
+  } catch (error) {
+    console.error("Message listener error:", error);
+  }
+});
 
 // ==========================================
 // INTERACTIONS
@@ -695,6 +1214,14 @@ async function sendError(interaction, error) {
 
 client.on("interactionCreate", async interaction => {
   try {
+    // BUTTONS
+
+    if (interaction.isButton()) {
+      if (interaction.customId.startsWith("ask:")) {
+        await handleAskButton(interaction);
+      }
+      return;
+    }
 
     // TEAM AUTOCOMPLETE
 
@@ -703,7 +1230,9 @@ client.on("interactionCreate", async interaction => {
 
       try {
         const teams = await getTeams();
-        const focused = interaction.options.getFocused().toLowerCase();
+        const focused = interaction.options
+          .getFocused()
+          .toLowerCase();
 
         const choices = teams
           .map(item => item.team)
@@ -712,13 +1241,13 @@ client.on("interactionCreate", async interaction => {
           )
           .slice(0, 25)
           .map(team => ({
-            name: team.displayName,
-            value: team.displayName
+            name: team.displayName.slice(0, 100),
+            value: team.displayName.slice(0, 100)
           }));
 
         await interaction.respond(choices);
       } catch (error) {
-        console.error("Autocomplete failed:", error.message);
+        console.error("Autocomplete failed:", error);
         await interaction.respond([]).catch(() => {});
       }
 
@@ -754,7 +1283,13 @@ client.on("interactionCreate", async interaction => {
         channelId
       ).catch(() => null);
 
-      if (!channel || !channel.isTextBased()) {
+      if (
+        !channel ||
+        ![
+          ChannelType.GuildText,
+          ChannelType.GuildAnnouncement
+        ].includes(channel.type)
+      ) {
         await interaction.reply({
           content: "The configured channel could not be found.",
           flags: MessageFlags.Ephemeral
@@ -789,7 +1324,9 @@ client.on("interactionCreate", async interaction => {
 
     const command = interaction.commandName;
 
+    // ======================================
     // SETUP
+    // ======================================
 
     if (command === "setup") {
       if (!interaction.memberPermissions?.has(
@@ -804,7 +1341,13 @@ client.on("interactionCreate", async interaction => {
 
       const channel = interaction.options.getChannel("channel");
 
-      if (!channel || !channel.isTextBased()) {
+      if (
+        !channel ||
+        ![
+          ChannelType.GuildText,
+          ChannelType.GuildAnnouncement
+        ].includes(channel.type)
+      ) {
         await interaction.reply({
           content: "Please select a valid text channel.",
           flags: MessageFlags.Ephemeral
@@ -812,30 +1355,40 @@ client.on("interactionCreate", async interaction => {
         return;
       }
 
+      const previous = getModules(
+        getSetting(interaction.guild.id)
+      );
+
+      const options = [
+        {
+          label: "Live Match Centre",
+          value: "matches"
+        },
+        {
+          label: "League Table",
+          value: "table"
+        },
+        {
+          label: "Upcoming Fixtures",
+          value: "fixtures"
+        }
+      ];
+
       const menu = new StringSelectMenuBuilder()
         .setCustomId(`pl_modules:${channel.id}`)
         .setPlaceholder("Select enabled modules")
         .setMinValues(1)
         .setMaxValues(3)
         .addOptions(
-          {
-            label: "Live Match Centre",
-            value: "matches",
-            default: true
-          },
-          {
-            label: "League Table",
-            value: "table"
-          },
-          {
-            label: "Upcoming Fixtures",
-            value: "fixtures"
-          }
+          options.map(option => ({
+            ...option,
+            default: previous.includes(option.value)
+          }))
         );
 
       await interaction.reply({
         content:
-          `Premier League Configuration\n\n` +
+          `## Premier League Configuration\n\n` +
           `Updates channel: <#${channel.id}>\n\n` +
           `Select which modules you want enabled.`,
         components: [
@@ -847,32 +1400,105 @@ client.on("interactionCreate", async interaction => {
       return;
     }
 
+    // ======================================
+    // ASK
+    // ======================================
+
+    if (command === "ask") {
+      const session = getSession(
+        interaction.guild.id,
+        interaction.user.id
+      );
+
+      await interaction.reply({
+        content: session
+          ? "You already have an active football AI conversation. What would you like to do?"
+          : "You don't have an active conversation. Would you like to start one?",
+        components: [
+          askButtons(interaction.user.id, Boolean(session))
+        ],
+        flags: MessageFlags.Ephemeral
+      });
+
+      return;
+    }
+
+    // ======================================
     // MATCHES
+    // ======================================
 
     if (command === "matches") {
       await interaction.deferReply();
 
       const matches = await getMatches();
 
-      await interaction.editReply(getMatchFeed(matches));
-      return;
-    }
+      if (!matches.length) {
+        await interaction.editReply(
+          componentMessage(
+            "Premier League Match Centre",
+            "No matches are currently listed by the football data provider."
+          )
+        );
+        return;
+      }
 
-    // TABLE
+      const context = JSON.stringify(matches, null, 2);
 
-    if (command === "table") {
-      await interaction.deferReply();
+      const question =
+        "Analyse the supplied Premier League match data. " +
+        "Summarise live matches, recent results and upcoming fixtures. " +
+        "Only mention facts contained in the data.";
 
-      const data = await getStandings();
-
-      await interaction.editReply(
-        getTableMessage(extractStandings(data))
+      await sendAIMessage(
+        interaction,
+        "Premier League Match Intelligence",
+        question,
+        context
       );
 
       return;
     }
 
+    // ======================================
+    // TABLE
+    // ======================================
+
+    if (command === "table") {
+      await interaction.deferReply();
+
+      const data = await getStandings();
+      const rows = extractStandings(data);
+
+      if (!rows.length) {
+        await interaction.editReply(
+          componentMessage(
+            "Premier League Table",
+            "League standings could not be retrieved."
+          )
+        );
+        return;
+      }
+
+      const context = JSON.stringify(rows, null, 2);
+
+      const question =
+        "Explain the current Premier League table using the supplied standings. " +
+        "Discuss the leading clubs, points differences and notable positions. " +
+        "Do not invent statistics or positions.";
+
+      await sendAIMessage(
+        interaction,
+        "Premier League Table Analysis",
+        question,
+        context
+      );
+
+      return;
+    }
+
+    // ======================================
     // TEAM
+    // ======================================
 
     if (command === "team") {
       await interaction.deferReply();
@@ -888,33 +1514,46 @@ client.on("interactionCreate", async interaction => {
 
       if (!match) {
         await interaction.editReply({
-          content: "Team not found."
+          content: "Team not found. Please select a Premier League club."
         });
         return;
       }
 
-      const data = await getTeamRoster(match.id);
-      const athletes = data.athletes || [];
+      const roster = await getTeamRoster(match.id);
+      const athletes = roster.athletes;
 
-      const lines = athletes.slice(0, 30).map(item => {
-        const player = item.athlete || item;
-        return `- ${clean(player.displayName)}`;
-      });
+      const squad = athletes.map(player => ({
+        name: player.displayName,
+        position: player.position?.displayName || "Unknown",
+        nationality: player.citizenship || "Unknown",
+        shirt: player.jersey || "Unknown"
+      }));
 
-      await interaction.editReply(
-        componentMessage(
-          match.displayName,
-          "First-team squad information.",
-          lines.length
-            ? lines
-            : ["No squad information available."]
-        )
+      const context = JSON.stringify({
+        club: match.displayName,
+        abbreviation: match.abbreviation,
+        location: match.location,
+        squad
+      }, null, 2);
+
+      const question =
+        `Give a detailed but concise profile of ${match.displayName}. ` +
+        "Use the supplied squad data to discuss available players and positions. " +
+        "Do not invent honours, managers, stadium details or statistics.";
+
+      await sendAIMessage(
+        interaction,
+        match.displayName,
+        question,
+        context
       );
 
       return;
     }
 
+    // ======================================
     // PLAYER
+    // ======================================
 
     if (command === "player") {
       await interaction.deferReply();
@@ -922,75 +1561,41 @@ client.on("interactionCreate", async interaction => {
       const name = interaction.options.getString("name");
       const teams = await getTeams();
 
-      let found = null;
-      let club = null;
+      const result = await findPlayer(name, teams);
 
-      for (const item of teams) {
-        const team = item.team;
-        if (!team?.id) continue;
-
-        try {
-          const roster = await getTeamRoster(team.id);
-
-          found = (roster.athletes || [])
-            .map(player => player.athlete || player)
-            .find(player =>
-              player.displayName?.toLowerCase() === name.toLowerCase()
-            );
-
-          if (found) {
-            club = team.displayName;
-            break;
-          }
-        } catch (error) {
-          console.error(
-            `Roster lookup failed for ${team.displayName}:`,
-            error.message
-          );
-        }
-      }
-
-      if (!found) {
+      if (!result) {
         await interaction.editReply({
-          content: "Player not found in the available team rosters."
+          content: "Player not found in the available Premier League squad data. Check the spelling or try their full name."
         });
         return;
       }
 
-      await interaction.editReply(
-        componentMessage(
-          found.displayName,
-          `Club: ${clean(club)}\nPosition: ${clean(found.position?.displayName || "Not available")}`,
-          [
-            `Nationality: ${clean(found.citizenship || "Not available")}`,
-            `Jersey: ${clean(found.jersey || "Not available")}`
-          ]
-        )
-      );
+      const player = result.player;
 
-      return;
-    }
+      const context = JSON.stringify({
+        name: player.displayName,
+        club: result.club,
+        position: player.position?.displayName || "Unknown",
+        nationality: player.citizenship || "Unknown",
+        shirt_number: player.jersey || "Unknown",
+        age: player.age || "Not supplied",
+        date_of_birth: player.dateOfBirth || "Not supplied",
+        height: player.displayHeight || "Not supplied",
+        weight: player.displayWeight || "Not supplied"
+      }, null, 2);
 
-    // GROQ AI ASSISTANT
+      const question =
+        `Create a player profile for ${player.displayName}. ` +
+        "Explain their club, position and the supplied profile details. " +
+        "You may discuss general football context, but do not invent " +
+        "goals, assists, appearances, injuries or transfer information. " +
+        "Clearly state when statistics are not supplied.";
 
-    if (command === "ask") {
-      await interaction.deferReply();
-
-      if (!GROQ_KEY) {
-        await interaction.editReply({
-          content: "The AI assistant is unavailable. The bot owner needs to configure GROQ."
-        });
-        return;
-      }
-
-      const question = interaction.options.getString("question");
-      const answer = await askGroq(question);
-
-      await interaction.editReply(
-        componentMessage(
-          "Premier League Football Assistant",
-          answer.slice(0, 4000)
-        )
+      await sendAIMessage(
+        interaction,
+        player.displayName,
+        question,
+        context
       );
 
       return;
@@ -1011,7 +1616,7 @@ client.once("ready", async () => {
   console.log("--------------------------------");
   console.log(`${client.user.tag} is online.`);
   console.log(`Serving ${client.guilds.cache.size} servers.`);
-  console.log("Premier League bot is running.");
+  console.log("Premier League Football Intelligence is running.");
   console.log("--------------------------------");
 
   try {
